@@ -1,4 +1,4 @@
-# 도면(DXF)에서 기둥과 보를 읽어 콘크리트 체적을 계산하는 프로그램
+# 도면(DXF)에서 기둥과 보를 읽어 콘크리트 체적과 거푸집 면적을 계산하는 프로그램
 import csv
 from itertools import combinations
 from math import dist
@@ -79,17 +79,62 @@ def volume_m3(width, depth, length):
     return (width / 1000) * (depth / 1000) * (length / 1000)
 
 
-def calculate_columns(dxf_file):
+def outside_strips(rectangle):
+    """사각형 네 변의 바로 바깥에 붙인 두께 1mm 띠 4개와 각각의 바깥 방향.
+
+    띠와 다른 부재가 겹친 넓이(mm²)는 두께가 1mm라서 곧 맞닿은 길이(mm)가 된다.
+    """
+    center = Vec2.sum(rectangle) / 4
+    strips = []
+    for i in range(4):
+        a, b = rectangle[i], rectangle[(i + 1) % 4]
+        outward = ((a + b) / 2 - center).normalize()
+        strips.append(([a, b, b + outward, a + outward], outward))
+    return strips
+
+
+def calculate_columns(dxf_file, beams):
+    """기둥마다 크기, 체적, 거푸집 면적을 계산한다."""
     rectangles, _ = read_layer(dxf_file, COLUMN_LAYER)
     results = []
     for rectangle in rectangles:
         width, depth = side_lengths(rectangle)
-        results.append((width, depth, volume_m3(width, depth, HEIGHT)))
+        gross = 2 * (width + depth) * HEIGHT  # 4면 전체 (mm²)
+        joints, deduction = 0, 0
+        for strip, _ in outside_strips(rectangle):
+            for beam in beams:
+                contact = overlap_area(strip, beam["shape"])  # 보가 붙은 폭
+                if contact > 0:
+                    joints += 1
+                    deduction += contact * beam["depth"]
+        results.append({
+            "width": width, "depth": depth,
+            "volume": volume_m3(width, depth, HEIGHT),
+            "joints": joints,
+            "gross": gross / 1_000_000,  # mm² -> ㎡
+            "deduction": deduction / 1_000_000,
+            "formwork": (gross - deduction) / 1_000_000,
+        })
     return results
 
 
+def check_beam_contacts(beams, columns):
+    """기둥 밖에서 보끼리 맞닿으면 멈춘다 (보 옆면에서 뺄 규칙이 아직 없음)."""
+    for beam1, beam2 in combinations(beams, 2):
+        for strip, outward in outside_strips(beam1):
+            for piece in overlap_pieces(strip, beam2):
+                # 맞닿은 선의 바깥쪽이나 안쪽이 기둥 속이면 실제로 드러난 면이 아니다
+                inner = [point - outward for point in piece]
+                in_column = max(
+                    sum(overlap_area(column, piece) for column in columns),
+                    sum(overlap_area(column, inner) for column in columns),
+                )
+                if abs(area(piece)) - in_column > 1:
+                    raise SystemExit("오류: 기둥 밖에서 서로 맞닿는 보가 있습니다. 거푸집 공제 규칙을 먼저 정해야 합니다.")
+
+
 def calculate_beams(dxf_file, csv_file):
-    """보마다 (기호, 폭, 춤, 순길이, 체적)을 계산한다."""
+    """보마다 크기, 순길이, 체적, 거푸집 면적을 계산한다."""
     columns, _ = read_layer(dxf_file, COLUMN_LAYER)
     beams, labels = read_layer(dxf_file, BEAM_LAYER)
     schedule = read_schedule(csv_file)
@@ -101,6 +146,8 @@ def calculate_beams(dxf_file, csv_file):
             inside_columns = sum(overlap_area(column, piece) for column in columns)
             if abs(area(piece)) - inside_columns > 1:
                 raise SystemExit("오류: 기둥 밖에서 서로 겹치는 보가 있습니다. 공제 규칙을 먼저 정해야 합니다.")
+
+    check_beam_contacts(beams, columns)
 
     results = []
     for beam in beams:
@@ -127,24 +174,34 @@ def calculate_beams(dxf_file, csv_file):
         # 기둥과 겹친 넓이를 폭으로 나누면 빼야 할 길이가 된다
         overlap = sum(overlap_area(column, beam) for column in columns)
         net_length = length - overlap / width
-        results.append((name, width, depth, net_length, volume_m3(width, depth, net_length)))
+        results.append({
+            "name": name, "shape": beam, "width": width, "depth": depth,
+            "length": net_length,
+            "volume": volume_m3(width, depth, net_length),
+            # 양쪽 측면(춤 2번) + 하부(폭 1번). 윗면은 제외
+            "formwork": (2 * depth + width) * net_length / 1_000_000,
+        })
     return results
 
 
+def total(items, key):
+    return sum(item[key] for item in items)
+
+
 if __name__ == "__main__":
-    columns = calculate_columns(DXF_FILE)
     beams = calculate_beams(DXF_FILE, CSV_FILE)
-    column_total = sum(column[-1] for column in columns)
-    beam_total = sum(beam[-1] for beam in beams)
+    columns = calculate_columns(DXF_FILE, beams)
 
     print(f"도면: {DXF_FILE.name}")
     print(f"\n[기둥] {len(columns)}개, 높이 {HEIGHT} mm")
-    for number, (width, depth, volume) in enumerate(columns, start=1):
-        print(f"  기둥 {number}: {width:g} x {depth:g} mm, 체적 {volume:.3f} ㎥")
+    for number, c in enumerate(columns, start=1):
+        print(f"  기둥 {number}: {c['width']:g} x {c['depth']:g} mm, 체적 {c['volume']:.3f} ㎥, "
+              f"거푸집 {c['gross']:.3f} - {c['deduction']:.3f} (보 {c['joints']}곳) = {c['formwork']:.3f} ㎡")
     print(f"\n[보] {len(beams)}개")
-    for number, (name, width, depth, length, volume) in enumerate(beams, start=1):
-        print(f"  보 {number} ({name}): {width:g} x {depth:g} mm, 순길이 {length:g} mm, 체적 {volume:.3f} ㎥")
+    for number, b in enumerate(beams, start=1):
+        print(f"  보 {number} ({b['name']}): {b['width']:g} x {b['depth']:g} mm, 순길이 {b['length']:g} mm, "
+              f"체적 {b['volume']:.3f} ㎥, 거푸집 {b['formwork']:.3f} ㎡")
     print("\n[합계]")
-    print(f"  기둥 {column_total:.3f} ㎥")
-    print(f"  보   {beam_total:.3f} ㎥")
-    print(f"  전체 {column_total + beam_total:.3f} ㎥")
+    for label, key, unit in (("콘크리트", "volume", "㎥"), ("거푸집", "formwork", "㎡")):
+        column_sum, beam_sum = total(columns, key), total(beams, key)
+        print(f"  {label}: 기둥 {column_sum:.3f} + 보 {beam_sum:.3f} = 전체 {column_sum + beam_sum:.3f} {unit}")
