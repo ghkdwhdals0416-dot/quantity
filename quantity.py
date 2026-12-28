@@ -1,5 +1,4 @@
 # 도면(DXF)에서 기둥과 보를 읽어 콘크리트 체적과 거푸집 면적을 계산하는 프로그램
-import csv
 from itertools import combinations
 from math import dist
 from pathlib import Path
@@ -7,6 +6,8 @@ from pathlib import Path
 import ezdxf
 from ezdxf.math import Vec2, area, is_point_in_polygon_2d
 from ezdxf.math.clipping import ConvexClippingPolygon2d
+
+import schedule
 
 # ----- 설정값 (도면이 바뀌면 여기만 고치면 됩니다) -----
 FOLDER = Path(__file__).parent
@@ -49,13 +50,9 @@ def read_layer(dxf_file, layer):
     return rectangles, labels
 
 
-def read_schedule(csv_file):
-    """일람표를 읽어 {기호: (폭, 춤)}으로 돌려준다. 단위 mm."""
-    with open(csv_file, encoding="utf-8-sig", newline="") as file:
-        return {
-            row["부재기호"].strip(): (float(row["폭"]), float(row["춤"]))
-            for row in csv.DictReader(file)
-        }
+def find_pending(members):
+    """폭이나 춤(두께)을 몰라서 아직 계산하지 않는 부재 목록."""
+    return [m for m in members if m["width"] is None or m["depth"] is None]
 
 
 def side_lengths(rectangle):
@@ -133,11 +130,11 @@ def check_beam_contacts(beams, columns):
                     raise SystemExit("오류: 기둥 밖에서 서로 맞닿는 보가 있습니다. 거푸집 공제 규칙을 먼저 정해야 합니다.")
 
 
-def calculate_beams(dxf_file, csv_file):
-    """보마다 크기, 순길이, 체적, 거푸집 면적을 계산한다."""
+def calculate_beams(dxf_file, members):
+    """보마다 크기, 순길이, 체적, 거푸집 면적을 계산한다. members는 일람표에서 읽은 부재 목록."""
     columns, _ = read_layer(dxf_file, COLUMN_LAYER)
     beams, labels = read_layer(dxf_file, BEAM_LAYER)
-    schedule = read_schedule(csv_file)
+    sizes = {m["name"]: (m["width"], m["depth"]) for m in members}
 
     # 기둥 밖에서 보끼리 겹치면 두 번 계산되므로 멈춘다 (어느 보에서 뺄지 아직 규칙이 없음)
     # 기둥 안에서 겹친 부분은 아래에서 기둥 몫으로 빠지므로 괜찮다
@@ -156,9 +153,11 @@ def calculate_beams(dxf_file, csv_file):
         if len(names) != 1:
             raise SystemExit(f"오류: 보 안에 기호가 1개 있어야 하는데 {len(names)}개입니다. {names}")
         name = names[0]
-        if name not in schedule:
+        if name not in sizes:
             raise SystemExit(f"오류: 일람표에 {name}이(가) 없습니다.")
-        width, depth = schedule[name]
+        width, depth = sizes[name]
+        if width is None or depth is None:
+            continue  # 치수가 비어 있는 보는 아직 계산하지 않는다 (find_pending으로 알려준다)
 
         # 도면 사각형의 두 변 중 일람표 폭과 같은 쪽이 폭, 나머지가 길이
         side1, side2 = side_lengths(beam)
@@ -189,7 +188,8 @@ def total(items, key):
 
 
 if __name__ == "__main__":
-    beams = calculate_beams(DXF_FILE, CSV_FILE)
+    members = schedule.read_file(CSV_FILE)
+    beams = calculate_beams(DXF_FILE, members)
     columns = calculate_columns(DXF_FILE, beams)
 
     print(f"도면: {DXF_FILE.name}")
@@ -201,6 +201,9 @@ if __name__ == "__main__":
     for number, b in enumerate(beams, start=1):
         print(f"  보 {number} ({b['name']}): {b['width']:g} x {b['depth']:g} mm, 순길이 {b['length']:g} mm, "
               f"체적 {b['volume']:.3f} ㎥, 거푸집 {b['formwork']:.3f} ㎡")
+    pending = find_pending(members)
+    if pending:
+        print("\n[아직 계산 안 함] " + ", ".join(row["name"] for row in pending))
     print("\n[합계]")
     for label, key, unit in (("콘크리트", "volume", "㎥"), ("거푸집", "formwork", "㎡")):
         column_sum, beam_sum = total(columns, key), total(beams, key)
