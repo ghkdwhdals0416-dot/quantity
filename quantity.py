@@ -15,7 +15,7 @@ DXF_FILE = FOLDER / "drawings" / "practice.dxf"
 CSV_FILE = FOLDER / "schedules" / "practice.csv"
 COLUMN_LAYER = "S-COL"
 BEAM_LAYER = "S-BEAM"
-HEIGHT = 3300  # 기둥 높이 = 층고 (mm)
+HEIGHT = 3300  # 기둥 높이 = 층고 (mm). 화면에서 따로 입력하지 않았을 때 쓰는 기본값
 
 
 def is_rectangle(shape):
@@ -90,13 +90,13 @@ def outside_strips(rectangle):
     return strips
 
 
-def calculate_columns(dxf_file, beams):
-    """기둥마다 크기, 체적, 거푸집 면적을 계산한다."""
+def calculate_columns(dxf_file, beams, height=HEIGHT):
+    """기둥마다 크기, 체적, 거푸집 면적을 계산한다. height는 기둥 높이(mm)."""
     rectangles, _ = read_layer(dxf_file, COLUMN_LAYER)
     results = []
     for rectangle in rectangles:
         width, depth = side_lengths(rectangle)
-        gross = 2 * (width + depth) * HEIGHT  # 4면 전체 (mm²)
+        gross = 2 * (width + depth) * height  # 4면 전체 (mm²)
         joints, deduction = 0, 0
         for strip, _ in outside_strips(rectangle):
             for beam in beams:
@@ -106,7 +106,7 @@ def calculate_columns(dxf_file, beams):
                     deduction += contact * beam["depth"]
         results.append({
             "width": width, "depth": depth,
-            "volume": volume_m3(width, depth, HEIGHT),
+            "volume": volume_m3(width, depth, height),
             "joints": joints,
             "gross": gross / 1_000_000,  # mm² -> ㎡
             "deduction": deduction / 1_000_000,

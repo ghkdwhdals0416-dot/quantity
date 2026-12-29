@@ -57,9 +57,9 @@ def column_name(shape, labels):
     return ", ".join(names) or "기호 없음"
 
 
-def make_table(columns, column_names, beams, pending):
+def make_table(columns, column_names, beams, pending, height):
     """기호·크기·길이가 같은 부재끼리 묶어 표로 만든다."""
-    rows = [("기둥", name, c, quantity.HEIGHT) for name, c in zip(column_names, columns)]
+    rows = [("기둥", name, c, height) for name, c in zip(column_names, columns)]
     rows += [("보", b["name"], b, b["length"]) for b in beams]
     table = pd.DataFrame([
         {
@@ -81,7 +81,7 @@ def make_table(columns, column_names, beams, pending):
     return table
 
 
-def make_excel(table, totals, drawing_name):
+def make_excel(table, totals, drawing_name, height):
     """표와 합계를 Excel 파일로 만든다."""
     total_rows = pd.DataFrame([
         {"부재": label, "개수": count, "체적 (㎥)": volume, "거푸집 (㎡)": formwork}
@@ -94,7 +94,7 @@ def make_excel(table, totals, drawing_name):
         total_rows.reindex(columns=table.columns).to_excel(
             writer, sheet_name="물량표", index=False, header=False, startrow=first_total - 1)
         sheet = writer.sheets["물량표"]
-        sheet["A1"] = f"도면: {drawing_name} / 기둥 높이: {quantity.HEIGHT} mm"
+        sheet["A1"] = f"도면: {drawing_name} / 기둥 높이: {height} mm"
         for row in sheet.iter_rows(min_row=first_total):
             for cell in row:
                 cell.font = Font(bold=True)
@@ -106,12 +106,12 @@ def make_excel(table, totals, drawing_name):
     return file.getvalue()
 
 
-def calculate(dxf_file, members):
+def calculate(dxf_file, members, height):
     """quantity.py의 함수로 도면을 읽고 계산한다."""
     column_drawing = quantity.read_layer(dxf_file, quantity.COLUMN_LAYER)
     beam_drawing = quantity.read_layer(dxf_file, quantity.BEAM_LAYER)
     beams = quantity.calculate_beams(dxf_file, members)
-    columns = quantity.calculate_columns(dxf_file, beams)
+    columns = quantity.calculate_columns(dxf_file, beams, height)
     return column_drawing, beam_drawing, columns, beams, quantity.find_pending(members)
 
 
@@ -183,18 +183,21 @@ try:
         st.info("올린 파일이 없어 연습용 도면(practice)으로 시연 중입니다.")
 
     members, choices = choose_members(schedule_data, schedule_name)
-    # 버튼을 누른 뒤 파일이나 고른 값이 바뀌면 다시 확인받는다
-    current = (hashlib.sha256(dxf_data).hexdigest(), choices)
+    height = st.number_input(
+        "기둥 높이 = 층고 (mm)", min_value=1000, max_value=20000, value=quantity.HEIGHT, step=100,
+        help="도면에는 높이가 없어서 직접 입력해야 합니다. 도면의 모든 기둥에 같은 높이를 씁니다.")
+    # 버튼을 누른 뒤 파일이나 고른 값, 높이가 바뀌면 다시 확인받는다
+    current = (hashlib.sha256(dxf_data).hexdigest(), choices, height)
     if st.button("이대로 계산", type="primary"):
         st.session_state["confirmed"] = current
     if st.session_state.get("confirmed") != current:
-        st.info("위 표가 맞는지 확인한 뒤 '이대로 계산'을 눌러 주세요.")
+        st.info("위 표와 기둥 높이가 맞는지 확인한 뒤 '이대로 계산'을 눌러 주세요.")
         st.stop()
 
     with tempfile.TemporaryDirectory() as folder:
         dxf_file = Path(folder) / "drawing.dxf"
         dxf_file.write_bytes(dxf_data)
-        result = calculate(dxf_file, members)
+        result = calculate(dxf_file, members, height)
 except SystemExit as error:  # quantity.py가 계산을 멈추면서 알려주는 이유
     st.error(str(error))
     st.stop()
@@ -220,11 +223,11 @@ with middle:
     st.caption("빨간색: 기둥 / 파란색: 보")
 
 st.subheader("부재별 물량")
-st.caption(f"기둥 높이는 {quantity.HEIGHT:,} mm로 계산했습니다. 도면에서 읽은 값이 아니라 quantity.py의 HEIGHT 값입니다.")
+st.caption(f"기둥 높이는 {height:,} mm로 계산했습니다. 도면에서 읽은 값이 아니라 화면에서 입력한 값입니다.")
 names = [column_name(shape, column_drawing[1]) for shape in column_drawing[0]]
 # 기둥은 도면 치수로 계산하므로, 일람표 칸이 비어 있어도 계산된 기둥은 목록에서 뺀다
 pending = [row for row in pending if row["name"] not in names]
-table = make_table(columns, names, beams, pending)
+table = make_table(columns, names, beams, pending, height)
 if pending:
     st.warning("아직 계산하지 않은 부재: " + ", ".join(row["name"] for row in pending) + " (합계에 포함되지 않음)")
 if {row["name"] for row in pending} & {text for text, _ in beam_drawing[1]}:
@@ -248,7 +251,7 @@ for box, (label, count, volume, formwork) in zip(st.columns(3), totals):
 
 st.download_button(
     "Excel 다운로드",
-    make_excel(table, totals, drawing_name),
+    make_excel(table, totals, drawing_name, height),
     file_name=f"{Path(drawing_name).stem}_물량표.xlsx",
     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     type="primary",
