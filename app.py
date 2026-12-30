@@ -8,7 +8,6 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 from ezdxf import DXFError
-from ezdxf.math import is_point_in_polygon_2d
 from openpyxl.styles import Font
 
 import quantity
@@ -16,18 +15,24 @@ import schedule
 
 COLUMN_COLOR = "#d62728"  # 빨간색
 BEAM_COLOR = "#1f5fd0"  # 파란색
+SLAB_COLOR = "#7a7a7a"  # 회색
+OPENING_COLOR = "#e08a00"  # 주황색
 
 
-def draw_svg(columns, beams):
-    """기둥과 보를 그림(SVG)으로 그린다. 각 항목은 (사각형 목록, 글자 목록)."""
-    points = [p for shapes, _ in (columns, beams) for shape in shapes for p in shape]
+def draw_svg(drawing):
+    """도면에서 읽은 부재를 그림(SVG)으로 그린다. 각 항목은 (도형 목록, 글자 목록)."""
+    layers = (  # 먼저 적은 것이 아래에 깔린다
+        (drawing["slabs"], SLAB_COLOR), (drawing["openings"], OPENING_COLOR),
+        (drawing["beams"], BEAM_COLOR), (drawing["columns"], COLUMN_COLOR),
+    )
+    points = [p for (shapes, _), _ in layers for shape in shapes for p in shape]
     left, right = min(p.x for p in points), max(p.x for p in points)
     bottom, top = min(p.y for p in points), max(p.y for p in points)
     size = max(right - left, top - bottom)
     margin = size * 0.05
 
     parts = []
-    for (shapes, labels), color in ((beams, BEAM_COLOR), (columns, COLUMN_COLOR)):
+    for (shapes, labels), color in layers:
         for shape in shapes:
             # CAD는 위쪽이 +y, 그림은 아래쪽이 +y라서 위아래를 뒤집는다
             corners = " ".join(f"{p.x - left:.1f},{top - p.y:.1f}" for p in shape)
@@ -51,37 +56,38 @@ def draw_svg(columns, beams):
     )
 
 
-def column_name(shape, labels):
-    """기둥 사각형 안에 적힌 기호. 없으면 '기호 없음'."""
-    names = [text for text, point in labels if is_point_in_polygon_2d(point, shape) >= 0]
-    return ", ".join(names) or "기호 없음"
-
-
-def make_table(columns, column_names, beams, pending, height):
+def make_table(result):
     """기호·크기·길이가 같은 부재끼리 묶어 표로 만든다."""
-    rows = [("기둥", name, c, height) for name, c in zip(column_names, columns)]
-    rows += [("보", b["name"], b, b["length"]) for b in beams]
-    table = pd.DataFrame([
+    rows = [
         {
-            "부재": f"{kind} {name}",
-            "개수": 1,
+            "부재": f"{kind} {item['name']}", "개수": 1,
             "크기 (mm)": f"{item['width']:g} x {item['depth']:g}",
-            "길이 (mm)": round(length, 1),
-            "체적 (㎥)": item["volume"],
-            "거푸집 (㎡)": item["formwork"],
-            "상태": "계산함",
+            "길이 (mm)": round(item["length"], 1), "면적 (㎡)": None,
+            "체적 (㎥)": item["volume"], "거푸집 (㎡)": item["formwork"], "상태": "계산함",
         }
-        for kind, name, item, length in rows
-    ])
-    table = table.groupby(["부재", "크기 (mm)", "길이 (mm)", "상태"], sort=False, as_index=False).sum()[list(table.columns)]
+        for kind, key in (("기둥", "columns"), ("보", "beams")) for item in result[key]
+    ]
+    rows += [
+        {
+            "부재": f"슬래브 {item['name']}", "개수": 1, "크기 (mm)": f"두께 {item['thickness']:g}",
+            "길이 (mm)": None, "면적 (㎡)": item["area"],
+            "체적 (㎥)": item["volume"], "거푸집 (㎡)": item["formwork"], "상태": "계산함",
+        }
+        for item in result["slabs"]
+    ]
+    table = pd.DataFrame(rows).astype({"길이 (mm)": float, "면적 (㎡)": float})
+    table = table.groupby(
+        ["부재", "크기 (mm)", "길이 (mm)", "상태"], sort=False, as_index=False, dropna=False
+    ).sum(min_count=1)[list(table.columns)]
     table["개수"] = table["개수"].astype("Int64")  # 빈 칸이 있어도 정수로 보이게 한다
-    for row in pending:
+    for row in result["pending"]:
         size = " x ".join("?" if v is None else f"{v:g}" for v in (row["width"], row["depth"]))
-        table.loc[len(table)] = [f"{row['kind']} {row['name']}".strip(), pd.NA, size, None, None, None, "아직 계산 안 함"]
+        table.loc[len(table)] = [
+            f"{row['kind']} {row['name']}".strip(), pd.NA, size, None, None, None, None, "아직 계산 안 함"]
     return table
 
 
-def make_excel(table, totals, drawing_name, height):
+def make_excel(table, totals, drawing_name, height, slab_thickness, warnings):
     """표와 합계를 Excel 파일로 만든다."""
     total_rows = pd.DataFrame([
         {"부재": label, "개수": count, "체적 (㎥)": volume, "거푸집 (㎡)": formwork}
@@ -94,25 +100,18 @@ def make_excel(table, totals, drawing_name, height):
         total_rows.reindex(columns=table.columns).to_excel(
             writer, sheet_name="물량표", index=False, header=False, startrow=first_total - 1)
         sheet = writer.sheets["물량표"]
-        sheet["A1"] = f"도면: {drawing_name} / 기둥 높이: {height} mm"
+        sheet["A1"] = f"도면: {drawing_name} / 층고: {height} mm / 기본 슬래브 두께: {slab_thickness} mm"
         for row in sheet.iter_rows(min_row=first_total):
             for cell in row:
                 cell.font = Font(bold=True)
-        for row in sheet.iter_rows(min_row=4, min_col=5, max_col=6):
+        for row in sheet.iter_rows(min_row=4, min_col=5, max_col=7):
             for cell in row:
-                cell.number_format = "#,##0.000"
-        for letter, width in zip("ABCDEFG", (16, 8, 14, 12, 12, 13, 17)):
+                cell.number_format = "#,##0.00"  # 값은 그대로 두고 둘째 자리까지만 보여준다
+        for number, text in enumerate(warnings):  # 화면의 주의 문구를 Excel에도 남긴다
+            sheet.cell(row=first_total + len(totals) + 1 + number, column=1, value=f"주의: {text}")
+        for letter, width in zip("ABCDEFGH", (16, 8, 14, 12, 12, 12, 13, 17)):
             sheet.column_dimensions[letter].width = width
     return file.getvalue()
-
-
-def calculate(dxf_file, members, height):
-    """quantity.py의 함수로 도면을 읽고 계산한다."""
-    column_drawing = quantity.read_layer(dxf_file, quantity.COLUMN_LAYER)
-    beam_drawing = quantity.read_layer(dxf_file, quantity.BEAM_LAYER)
-    beams = quantity.calculate_beams(dxf_file, members)
-    columns = quantity.calculate_columns(dxf_file, beams, height)
-    return column_drawing, beam_drawing, columns, beams, quantity.find_pending(members)
 
 
 def choose_members(data, filename):
@@ -183,21 +182,28 @@ try:
         st.info("올린 파일이 없어 연습용 도면(practice)으로 시연 중입니다.")
 
     members, choices = choose_members(schedule_data, schedule_name)
-    height = st.number_input(
-        "기둥 높이 = 층고 (mm)", min_value=1000, max_value=20000, value=quantity.HEIGHT, step=100,
-        help="도면에는 높이가 없어서 직접 입력해야 합니다. 도면의 모든 기둥에 같은 높이를 씁니다.")
-    # 버튼을 누른 뒤 파일이나 고른 값, 높이가 바뀌면 다시 확인받는다
-    current = (hashlib.sha256(dxf_data).hexdigest(), choices, height)
+    st.subheader("높이 입력")
+    st.caption("평면도에는 높이가 없어서 직접 입력해야 합니다.")
+    left, right = st.columns(2)
+    height = left.number_input(
+        "층고 (mm)", min_value=1000, max_value=20000, value=quantity.HEIGHT, step=100,
+        help="그 층 바닥 구조체 아랫면부터 위층 바닥 구조체 아랫면까지. 마감 두께는 넣지 않습니다. "
+             "도면의 모든 기둥에 같은 층고를 씁니다.")
+    slab_thickness = right.number_input(
+        "기본 슬래브 두께 (mm)", min_value=0, max_value=1000, value=0, step=10,
+        help="슬래브가 없으면 0. 두께가 다른 슬래브는 도면에 기호(예: S2)를 적고 일람표에 그 기호의 두께를 넣으면 됩니다.")
+    # 버튼을 누른 뒤 파일이나 고른 값, 높이, 두께가 바뀌면 다시 확인받는다
+    current = (hashlib.sha256(dxf_data).hexdigest(), choices, height, slab_thickness)
     if st.button("이대로 계산", type="primary"):
         st.session_state["confirmed"] = current
     if st.session_state.get("confirmed") != current:
-        st.info("위 표와 기둥 높이가 맞는지 확인한 뒤 '이대로 계산'을 눌러 주세요.")
+        st.info("일람표, 층고, 슬래브 두께가 맞는지 확인한 뒤 '이대로 계산'을 눌러 주세요.")
         st.stop()
 
     with tempfile.TemporaryDirectory() as folder:
         dxf_file = Path(folder) / "drawing.dxf"
         dxf_file.write_bytes(dxf_data)
-        result = calculate(dxf_file, members, height)
+        result = quantity.calculate(dxf_file, members, height, slab_thickness)
 except SystemExit as error:  # quantity.py가 계산을 멈추면서 알려주는 이유
     st.error(str(error))
     st.stop()
@@ -211,47 +217,49 @@ except (KeyError, ValueError, TypeError, AttributeError):
     st.error("오류: 파일 내용을 처리할 수 없습니다. 도면과 일람표의 형식을 확인해 주세요.")
     st.stop()
 
-column_drawing, beam_drawing, columns, beams, pending = result
-if not columns and not beams:
-    st.error(f"오류: 도면의 {quantity.COLUMN_LAYER}, {quantity.BEAM_LAYER} 레이어에 부재가 없습니다.")
+columns, beams, slabs = result["columns"], result["beams"], result["slabs"]
+if not columns and not beams and not slabs:
+    st.error(f"오류: 도면의 {quantity.COLUMN_LAYER}, {quantity.BEAM_LAYER}, {quantity.SLAB_LAYER} 레이어에 부재가 없습니다.")
     st.stop()
 
 st.subheader(f"도면: {drawing_name}")
 _, middle, _ = st.columns([1, 3, 1])
 with middle:
-    st.image(draw_svg(column_drawing, beam_drawing))
-    st.caption("빨간색: 기둥 / 파란색: 보")
+    st.image(draw_svg(result["drawing"]))
+    st.caption("빨간색: 기둥 / 파란색: 보 / 회색: 슬래브 / 주황색: 개구부")
 
 st.subheader("부재별 물량")
-st.caption(f"기둥 높이는 {height:,} mm로 계산했습니다. 도면에서 읽은 값이 아니라 화면에서 입력한 값입니다.")
-names = [column_name(shape, column_drawing[1]) for shape in column_drawing[0]]
-# 기둥은 도면 치수로 계산하므로, 일람표 칸이 비어 있어도 계산된 기둥은 목록에서 뺀다
-pending = [row for row in pending if row["name"] not in names]
-table = make_table(columns, names, beams, pending, height)
-if pending:
-    st.warning("아직 계산하지 않은 부재: " + ", ".join(row["name"] for row in pending) + " (합계에 포함되지 않음)")
-if {row["name"] for row in pending} & {text for text, _ in beam_drawing[1]}:
-    st.warning("치수가 비어 있는 보가 도면에 있습니다. 그 보가 붙는 기둥 면은 빼지 못해 기둥 거푸집이 실제보다 크게 나옵니다.")
+st.caption(
+    f"층고 {height:,} mm, 기본 슬래브 두께 {slab_thickness:,} mm로 계산했습니다. "
+    "기둥의 길이는 슬래브 두께를 뺀 높이, 보의 길이는 기둥이나 큰 보 사이의 순길이입니다.")
+warnings = list(result["warnings"])
+if result["pending"]:
+    warnings.append("아직 계산하지 않은 부재: " + ", ".join(m["name"] for m in result["pending"]) + " (합계에 포함되지 않음)")
+for text in warnings:
+    st.warning(text)
+table = make_table(result)
 number_format = {
     "길이 (mm)": st.column_config.NumberColumn(format="%.0f"),
-    "체적 (㎥)": st.column_config.NumberColumn(format="%.3f"),
-    "거푸집 (㎡)": st.column_config.NumberColumn(format="%.3f"),
+    "면적 (㎡)": st.column_config.NumberColumn(format="%.2f"),
+    "체적 (㎥)": st.column_config.NumberColumn(format="%.2f"),
+    "거푸집 (㎡)": st.column_config.NumberColumn(format="%.2f"),
 }
 st.dataframe(table, hide_index=True, width="stretch", column_config=number_format)
 
 totals = [
     (label, len(items), quantity.total(items, "volume"), quantity.total(items, "formwork"))
-    for label, items in (("기둥 합계", columns), ("보 합계", beams), ("전체 합계", columns + beams))
+    for label, items in (
+        ("기둥 합계", columns), ("보 합계", beams), ("슬래브 합계", slabs), ("전체 합계", columns + beams + slabs))
 ]
-for box, (label, count, volume, formwork) in zip(st.columns(3), totals):
+for box, (label, count, volume, formwork) in zip(st.columns(4), totals):
     with box.container(border=True):
         st.markdown(f"**{label}** ({count}개)")
-        st.metric("콘크리트", f"{volume:,.3f} ㎥")
-        st.metric("거푸집", f"{formwork:,.3f} ㎡")
+        st.metric("콘크리트", f"{volume:,.2f} ㎥")
+        st.metric("거푸집", f"{formwork:,.2f} ㎡")
 
 st.download_button(
     "Excel 다운로드",
-    make_excel(table, totals, drawing_name, height),
+    make_excel(table, totals, drawing_name, height, slab_thickness, warnings),
     file_name=f"{Path(drawing_name).stem}_물량표.xlsx",
     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     type="primary",
