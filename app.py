@@ -81,7 +81,7 @@ def make_table(columns, column_names, beams, pending):
     return table
 
 
-def make_excel(table, totals, drawing_name):
+def make_excel(table, totals, drawing_name, edits):
     """표와 합계를 Excel 파일로 만든다."""
     total_rows = pd.DataFrame([
         {"부재": label, "개수": count, "체적 (㎥)": volume, "거푸집 (㎡)": formwork}
@@ -95,6 +95,8 @@ def make_excel(table, totals, drawing_name):
             writer, sheet_name="물량표", index=False, header=False, startrow=first_total - 1)
         sheet = writer.sheets["물량표"]
         sheet["A1"] = f"도면: {drawing_name} / 기둥 높이: {quantity.HEIGHT} mm"
+        if edits:
+            sheet["A2"] = "화면에서 고친 일람표 값: " + ", ".join(edits)
         for row in sheet.iter_rows(min_row=first_total):
             for cell in row:
                 cell.font = Font(bold=True)
@@ -113,6 +115,41 @@ def calculate(dxf_file, members):
     beams = quantity.calculate_beams(dxf_file, members)
     columns = quantity.calculate_columns(dxf_file, beams)
     return column_drawing, beam_drawing, columns, beams, quantity.find_pending(members)
+
+
+def edit_members(members, key):
+    """일람표를 표로 보여주고, 화면에서 고친 폭과 춤을 넣은 부재 목록을 돌려준다. 원본 파일은 바뀌지 않는다."""
+    labels = {"width": "폭 (mm)", "depth": "춤·두께 (mm)"}
+    versions = st.session_state.setdefault("edit-versions", {})  # 번호가 바뀌면 표가 처음 값으로 돌아간다
+    size = st.column_config.NumberColumn(min_value=1, max_value=20000, format="%.10g")
+    edited = st.data_editor(
+        pd.DataFrame([
+            {
+                "부재기호": m["name"], "부재종류": m["kind"], "일람표에 적힌 값": m["raw"],
+                labels["width"]: m["width"], labels["depth"]: m["depth"], "확인할 점": m["problem"],
+            } for m in members
+        ]).astype({label: float for label in labels.values()}),
+        disabled=["부재기호", "부재종류", "일람표에 적힌 값", "확인할 점"],
+        column_config={label: size for label in labels.values()},
+        hide_index=True, width="stretch", key=f"members-{key}-{versions.get(key, 0)}")
+    st.caption(
+        "폭과 춤·두께는 칸을 두 번 눌러 고칠 수 있습니다. 올린 일람표 파일은 바뀌지 않습니다.  \n"
+        "기둥은 도면에 그린 크기로 계산하므로 여기서 고쳐도 물량이 바뀌지 않고, 보의 폭은 도면에 그린 폭과 같아야 합니다.")
+
+    result = []
+    for member, (_, row) in zip(members, edited.iterrows()):
+        new = {field: None if pd.isna(row[label]) else float(row[label]) for field, label in labels.items()}
+        edits = [
+            f"{member['name']} {name} " + " → ".join("빈 칸" if v is None else f"{v:g}" for v in (member[field], new[field]))
+            for field, name in (("width", "폭"), ("depth", "춤·두께")) if member[field] != new[field]
+        ]
+        result.append({**member, **new, "edits": edits})
+    if any(m["edits"] for m in result):
+        st.info("화면에서 고친 값: " + ", ".join(edit for m in result for edit in m["edits"]))
+        if st.button("고친 값 되돌리기"):
+            versions[key] = versions.get(key, 0) + 1
+            st.rerun()
+    return result
 
 
 def choose_members(data, filename):
@@ -148,16 +185,13 @@ def choose_members(data, filename):
         st.info("부재기호 열과 크기 열(크기, 폭, 춤, 두께 중 하나 이상)을 골라 주세요.")
         st.stop()
     members = schedule.read_members(rows, header_row, columns, unit)
-    st.dataframe(pd.DataFrame([
-        {
-            "부재기호": m["name"], "부재종류": m["kind"], "일람표에 적힌 값": m["raw"],
-            "폭 (mm)": m["width"], "춤·두께 (mm)": m["depth"], "확인할 점": m["problem"],
-        } for m in members
-    ]).astype({"폭 (mm)": float, "춤·두께 (mm)": float}), hide_index=True, width="stretch")
+    settings = (file_id, title, header_row, tuple(columns.items()), unit)
+    members = edit_members(members, settings)
     small = schedule.small_members(members)
     if small:
         st.warning(f"치수가 {schedule.SMALL} mm보다 작습니다. 단위가 맞는지 확인해 주세요: " + ", ".join(small))
-    return members, (file_id, title, header_row, tuple(columns.items()), unit)
+    # 고친 값도 넣어서, 값을 바꾸면 다시 확인받는다
+    return members, (settings, tuple((m["width"], m["depth"]) for m in members))
 
 
 st.set_page_config(page_title="2D CAD 골조 물량 자동산출", layout="wide")
@@ -248,7 +282,7 @@ for box, (label, count, volume, formwork) in zip(st.columns(3), totals):
 
 st.download_button(
     "Excel 다운로드",
-    make_excel(table, totals, drawing_name),
+    make_excel(table, totals, drawing_name, [edit for m in members for edit in m["edits"]]),
     file_name=f"{Path(drawing_name).stem}_물량표.xlsx",
     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     type="primary",
