@@ -185,10 +185,10 @@ try:
     members, choices = choose_members(schedule_data, schedule_name)
     # 버튼을 누른 뒤 파일이나 고른 값이 바뀌면 다시 확인받는다
     current = (hashlib.sha256(dxf_data).hexdigest(), choices)
-    if st.button("이대로 계산", type="primary"):
+    if st.button("물량 계산하기", type="primary"):
         st.session_state["confirmed"] = current
     if st.session_state.get("confirmed") != current:
-        st.info("위 표가 맞는지 확인한 뒤 '이대로 계산'을 눌러 주세요.")
+        st.info("위 표가 맞는지 확인한 뒤 '물량 계산하기'를 눌러 주세요.")
         st.stop()
 
     with tempfile.TemporaryDirectory() as folder:
