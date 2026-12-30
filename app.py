@@ -194,10 +194,10 @@ try:
         help="슬래브가 없으면 0. 두께가 다른 슬래브는 도면에 기호(예: S2)를 적고 일람표에 그 기호의 두께를 넣으면 됩니다.")
     # 버튼을 누른 뒤 파일이나 고른 값, 높이, 두께가 바뀌면 다시 확인받는다
     current = (hashlib.sha256(dxf_data).hexdigest(), choices, height, slab_thickness)
-    if st.button("이대로 계산", type="primary"):
+    if st.button("물량 계산하기", type="primary"):
         st.session_state["confirmed"] = current
     if st.session_state.get("confirmed") != current:
-        st.info("일람표, 층고, 슬래브 두께가 맞는지 확인한 뒤 '이대로 계산'을 눌러 주세요.")
+        st.info("일람표, 층고, 슬래브 두께가 맞는지 확인한 뒤 '물량 계산하기'를 눌러 주세요.")
         st.stop()
 
     with tempfile.TemporaryDirectory() as folder:
