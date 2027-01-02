@@ -201,6 +201,7 @@ with st.sidebar:
     st.header("파일 올리기")
     dxf_upload = st.file_uploader("DXF 도면 파일", type="dxf")
     csv_upload = st.file_uploader("부재 일람표 파일 (CSV, Excel)", type=["csv", "xlsx"])
+    st.caption("이 사이트는 인터넷에 공개되어 있습니다. 회사 도면은 올리지 마세요.")
 
 # 하나만 올렸을 때 연습용 파일과 섞어 계산하면 틀린 물량이 나오므로 기다린다
 if bool(dxf_upload) != bool(csv_upload):
